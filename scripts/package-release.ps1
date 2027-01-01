@@ -33,6 +33,7 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 try {
     Copy-Item $absBinary (Join-Path $staging 'mempure.exe') -Force
     Copy-Item (Join-Path $repoRoot 'README.md') (Join-Path $staging 'README.md') -Force
+    Copy-Item (Join-Path $repoRoot 'README_en.md') (Join-Path $staging 'README_en.md') -Force
     Copy-Item (Join-Path $repoRoot 'LICENSE') (Join-Path $staging 'LICENSE') -Force
 
     $markerText = "# Delete this file to store MemPure config in %APPDATA%\MemPure instead of this folder.`n"

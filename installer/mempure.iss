@@ -51,6 +51,7 @@ Name: "autostart"; Description: "Start MemPure automatically with Windows"; Grou
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "mempure.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README_en.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
