@@ -1,4 +1,5 @@
 use crate::json::{escape_string, parse as parse_json};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -193,9 +194,22 @@ impl Default for AppConfig {
 pub const MENU_THRESHOLD_PRESETS: [u8; 8] = [50, 60, 70, 75, 80, 85, 90, 95];
 pub const MENU_INTERVAL_PRESETS: [u32; 7] = [5, 10, 15, 30, 60, 90, 120];
 
+fn resolve_app_dir(exe_dir: Option<&Path>, appdata: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        if dir.join("portable").exists() || dir.join("config.json").exists() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    appdata.map(|dir| PathBuf::from(dir).join("MemPure"))
+}
+
 impl AppConfig {
     pub fn app_dir() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("MemPure"))
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let appdata = std::env::var_os("APPDATA");
+        resolve_app_dir(exe_dir.as_deref(), appdata.as_deref())
     }
 
     pub fn config_path() -> Option<PathBuf> {
@@ -678,5 +692,27 @@ mod tests {
         assert_eq!(cfg.danger_percent, 95);
         assert_eq!(cfg.tray_font_size, 6);
         assert_eq!(cfg.tray_font, "Segoe UI");
+    }
+
+    #[test]
+    fn portable_mode_prefers_exe_dir_when_marker_present() {
+        let base = std::env::temp_dir().join(format!(
+            "mempure_portable_test_{}",
+            std::process::id()
+        ));
+        let exe_dir = base.join("exe");
+        let appdata_dir = base.join("appdata");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&exe_dir).expect("create exe temp dir");
+        fs::create_dir_all(&appdata_dir).expect("create appdata temp dir");
+
+        let resolved_default = resolve_app_dir(Some(&exe_dir), Some(appdata_dir.as_os_str()));
+        assert_eq!(resolved_default, Some(appdata_dir.join("MemPure")));
+
+        fs::write(exe_dir.join("portable"), "").expect("create portable marker");
+        let resolved_portable = resolve_app_dir(Some(&exe_dir), Some(appdata_dir.as_os_str()));
+        assert_eq!(resolved_portable, Some(exe_dir.clone()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

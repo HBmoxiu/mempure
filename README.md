@@ -58,7 +58,7 @@ mempure.exe --stats     # Print live memory statistics as JSON/text and exit
 mempure.exe --clean     # Run a one-shot memory clean (respecting saved config) and exit
 ```
 
-Configuration is saved to `%APPDATA%\MemPure\config.json` and unexpected crashes are automatically logged to `%APPDATA%\MemPure\crash.log`.
+Configuration is saved to `%APPDATA%\MemPure\config.json` and unexpected crashes are automatically logged to `%APPDATA%\MemPure\crash.log`. **Portable mode**: if a `portable` marker file or `config.json` exists next to `mempure.exe` (included automatically in the portable `.zip` / `.7z` archives), MemPure stores `config.json` and `crash.log` in that folder instead; the Setup installer uses `%APPDATA%\MemPure`.
 
 ### Build from Source
 
@@ -91,7 +91,7 @@ The optimized single executable is written to `target\release\mempure.exe`.
 - **中键单击托盘**：立即清理内存
 - **右键单击托盘**：深色菜单（清理内存 / 清理区域 / 清理界限 / 清理间隔 / 设置 / 以管理员身份重启 / 退出）
 
-命令行参数：`--version`、`--stats`、`--clean`。配置文件位于 `%APPDATA%\MemPure\config.json`，崩溃日志自动写入 `%APPDATA%\MemPure\crash.log`。
+命令行参数：`--version`、`--stats`、`--clean`。配置文件位于 `%APPDATA%\MemPure\config.json`，崩溃日志自动写入 `%APPDATA%\MemPure\crash.log`。**便携模式**：若 `mempure.exe` 同目录下存在 `portable` 标记文件或 `config.json`（便携版 `.zip` / `.7z` 已内置），配置与崩溃日志将保存在程序所在目录；安装包（Setup）版本默认使用 `%APPDATA%\MemPure`。
 
 ### 从源码编译
 
