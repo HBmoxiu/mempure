@@ -384,6 +384,7 @@ impl AppState {
             }
             SettingsHit::ResetAll => {
                 self.config = AppConfig::default();
+                let _ = self.config.sync_skip_uac_task(self.is_elevated);
                 let _ = self.config.sync_autostart(self.is_elevated);
                 update_tray = true;
             }
@@ -2587,6 +2588,7 @@ pub struct RunOptions {
     pub open_settings_on_start: bool,
     pub clean_on_start: bool,
     pub set_skip_uac_on_start: Option<bool>,
+    pub from_skip_uac: bool,
 }
 
 struct SingleInstanceGuard(HANDLE);
@@ -2606,13 +2608,39 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         let mutex = CreateMutexW(None, true, w!("Local\\MemPure_SingleInstance_Mutex"))
             .map_err(|e| format!("CreateMutexW failed: {e}"))?;
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
-        let _guard = SingleInstanceGuard(mutex);
+        let mut _guard = SingleInstanceGuard(mutex);
         if already_running
             && !options.clean_on_start
             && !options.open_on_start
             && !options.open_settings_on_start
         {
             return Ok(());
+        }
+
+        let config = AppConfig::load();
+        let elevated = is_elevated();
+
+        if !elevated
+            && !already_running
+            && !options.from_skip_uac
+            && options.set_skip_uac_on_start.is_none()
+            && config.skip_uac
+        {
+            drop(_guard);
+            if matches!(AppConfig::try_run_skip_uac_task(), Ok(true)) {
+                return Ok(());
+            }
+            let retry_mutex = CreateMutexW(None, true, w!("Local\\MemPure_SingleInstance_Mutex"))
+                .map_err(|e| format!("CreateMutexW failed: {e}"))?;
+            let retry_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            _guard = SingleInstanceGuard(retry_mutex);
+            if retry_exists
+                && !options.clean_on_start
+                && !options.open_on_start
+                && !options.open_settings_on_start
+            {
+                return Ok(());
+            }
         }
 
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -2663,7 +2691,6 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             }
         };
 
-        let config = AppConfig::load();
         let dark_taskbar = query_is_dark_taskbar();
         let dark_apps = query_is_dark_apps();
         let mut flyout = match FlyoutWindow::create(hinstance, dark_apps) {
@@ -2682,7 +2709,6 @@ pub fn run(options: RunOptions) -> Result<(), String> {
 
         let stats = MemoryStats::query().unwrap_or_default();
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let elevated = is_elevated();
 
         let mut state = AppState {
             host_hwnd,
@@ -2713,6 +2739,9 @@ pub fn run(options: RunOptions) -> Result<(), String> {
                 let _ = state.config.sync_autostart(true);
                 let _ = state.config.save();
             }
+        } else if state.is_elevated && state.config.skip_uac {
+            let _ = state.config.sync_skip_uac_task(true);
+            let _ = state.config.sync_autostart(true);
         }
         state.update_tray(true);
 

@@ -2,10 +2,15 @@ use crate::json::{escape_string, parse as parse_json};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BSTR, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, RPC_E_CHANGED_MODE};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Diagnostics::Debug::{
     SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
 };
@@ -14,8 +19,11 @@ use windows::Win32::System::Registry::{
     KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::TaskScheduler::{
+    ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const SKIP_UAC_TASK_NAME: &str = "MemPure_SkipUAC";
 const CRASH_LOG_MAX_BYTES: u64 = 256 * 1024;
 
@@ -421,57 +429,255 @@ impl AppConfig {
     pub fn effective_auto_clean_mask(&self) -> CleanMask {
         self.clean_mask.clone()
     }
+}
 
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape(input: &str) -> String {
+    input
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn build_skip_uac_sddl(user_sid: &str) -> String {
+    format!("D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;{user_sid})")
+}
+
+fn build_skip_uac_task_xml(exe_path: &Path, user_sid: &str, logon_trigger: bool) -> String {
+    let escaped_sid = xml_escape(user_sid);
+    let escaped_exe = xml_escape(&exe_path.to_string_lossy());
+    let triggers = if logon_trigger {
+        format!(
+            "  <Triggers>\n    <LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>{escaped_sid}</UserId>\n    </LogonTrigger>\n  </Triggers>"
+        )
+    } else {
+        "  <Triggers />".to_string()
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n\
+{triggers}\n\
+  <Principals>\n\
+    <Principal id=\"Author\">\n\
+      <UserId>{escaped_sid}</UserId>\n\
+      <LogonType>InteractiveToken</LogonType>\n\
+      <RunLevel>HighestAvailable</RunLevel>\n\
+    </Principal>\n\
+  </Principals>\n\
+  <Settings>\n\
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\n\
+    <StartWhenAvailable>false</StartWhenAvailable>\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\n\
+    <Enabled>true</Enabled>\n\
+    <Hidden>false</Hidden>\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
+    <WakeToRun>false</WakeToRun>\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
+    <Priority>7</Priority>\n\
+  </Settings>\n\
+  <Actions Context=\"Author\">\n\
+    <Exec>\n\
+      <Command>\"{escaped_exe}\"</Command>\n\
+      <Arguments>--from-skip-uac</Arguments>\n\
+    </Exec>\n\
+  </Actions>\n\
+</Task>"
+    )
+}
+
+fn extract_xml_command(xml: &str) -> Option<String> {
+    let start_tag = "<Command>";
+    let end_tag = "</Command>";
+    let start = xml.find(start_tag)? + start_tag.len();
+    let rest = &xml[start..];
+    let end = rest.find(end_tag)?;
+    let raw = xml_unescape(rest[..end].trim());
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        Some(trimmed[1..trimmed.len() - 1].to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn normalize_windows_path(p: &str) -> String {
+    let trimmed = p.trim();
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    unquoted.replace('/', "\\").to_ascii_lowercase()
+}
+
+struct ComInitGuard(bool);
+
+impl ComInitGuard {
+    fn new() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self(true))
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self(false))
+        } else {
+            Err(format!("CoInitializeEx failed: {:?}", hr))
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn current_user_sid() -> Result<String, String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return Err("GetTokenInformation returned empty buffer size".to_string());
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        let info_res = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut _),
+            needed,
+            &mut needed,
+        );
+        if let Err(e) = info_res {
+            let _ = CloseHandle(token);
+            return Err(format!("GetTokenInformation(TokenUser) failed: {e}"));
+        }
+
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut pwstr = PWSTR::null();
+        let conv_res = ConvertSidToStringSidW(user.User.Sid, &mut pwstr);
+        if let Err(e) = conv_res {
+            let _ = CloseHandle(token);
+            return Err(format!("ConvertSidToStringSidW failed: {e}"));
+        }
+
+        let sid = pwstr.to_string().map_err(|e| e.to_string());
+        let _ = LocalFree(HLOCAL(pwstr.0 as *mut _));
+        let _ = CloseHandle(token);
+        sid
+    }
+}
+
+fn connect_task_root() -> Result<(ComInitGuard, ITaskFolder), String> {
+    let com = ComInitGuard::new()?;
+    let root = unsafe {
+        let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("CoCreateInstance(TaskScheduler) failed: {e}"))?;
+        let empty = VARIANT::default();
+        service
+            .Connect(&empty, &empty, &empty, &empty)
+            .map_err(|e| format!("ITaskService::Connect failed: {e}"))?;
+        service
+            .GetFolder(&BSTR::from("\\"))
+            .map_err(|e| format!("ITaskService::GetFolder failed: {e}"))?
+    };
+    Ok((com, root))
+}
+
+impl AppConfig {
     pub fn sync_skip_uac_task(&self, is_elevated: bool) -> Result<(), String> {
         if !is_elevated {
             return Err("Administrator privileges required for Skip UAC task".to_string());
         }
+        let (_com, root) = connect_task_root()?;
+        let task_name = BSTR::from(SKIP_UAC_TASK_NAME);
         if self.skip_uac {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let tr = format!("\"{}\"", exe.display());
-            let mut cmd = Command::new("schtasks");
-            cmd.creation_flags(CREATE_NO_WINDOW).args([
-                "/Create",
-                "/TN",
-                SKIP_UAC_TASK_NAME,
-                "/TR",
-                &tr,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/F",
-            ]);
-            let status = cmd.status().map_err(|e| e.to_string())?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("schtasks /Create failed: {status}"))
+            let sid = current_user_sid()?;
+            let xml = build_skip_uac_task_xml(&exe, &sid, self.start_with_windows);
+            let sddl = build_skip_uac_sddl(&sid);
+            let empty = VARIANT::default();
+            let sddl_var = VARIANT::from(sddl.as_str());
+            unsafe {
+                root.RegisterTask(
+                    &task_name,
+                    &BSTR::from(xml),
+                    TASK_CREATE_OR_UPDATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &sddl_var,
+                )
+                .map_err(|e| format!("ITaskFolder::RegisterTask failed: {e}"))?;
             }
         } else {
-            let mut cmd = Command::new("schtasks");
-            cmd.creation_flags(CREATE_NO_WINDOW)
-                .args(["/Delete", "/TN", SKIP_UAC_TASK_NAME, "/F"]);
-            let _ = cmd.status();
-            Ok(())
+            unsafe {
+                let _ = root.DeleteTask(&task_name, 0);
+            }
         }
+        Ok(())
+    }
+
+    pub fn try_run_skip_uac_task() -> Result<bool, String> {
+        let (_com, root) = connect_task_root()?;
+        let task = match unsafe { root.GetTask(&BSTR::from(SKIP_UAC_TASK_NAME)) } {
+            Ok(t) => t,
+            Err(_) => return Ok(false),
+        };
+        let xml = unsafe { task.Xml() }
+            .map_err(|e| format!("IRegisteredTask::Xml failed: {e}"))?
+            .to_string();
+        let Some(task_cmd) = extract_xml_command(&xml) else {
+            return Ok(false);
+        };
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if normalize_windows_path(&task_cmd)
+            != normalize_windows_path(&current_exe.to_string_lossy())
+        {
+            return Ok(false);
+        }
+        let empty = VARIANT::default();
+        unsafe {
+            task.Run(&empty)
+                .map_err(|e| format!("IRegisteredTask::Run failed: {e}"))?;
+        }
+        Ok(true)
     }
 
     pub fn sync_autostart(&self, is_elevated: bool) -> Result<(), String> {
         const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         const VALUE_NAME: PCWSTR = w!("MemPure");
 
-        if self.skip_uac && self.start_with_windows && is_elevated {
+        if is_elevated {
             let _ = self.sync_skip_uac_task(true);
-            unsafe {
-                let mut key = HKEY::default();
-                if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut key).is_ok()
-                {
-                    let _ = RegDeleteValueW(key, VALUE_NAME);
-                    let _ = RegCloseKey(key);
-                }
-            }
-            return Ok(());
         }
 
         unsafe {
@@ -482,7 +688,7 @@ impl AppConfig {
                 return Err(format!("Failed to open Run key: {:?}", open_status));
             }
 
-            let res = if self.start_with_windows {
+            let res = if self.start_with_windows && !self.skip_uac {
                 match std::env::current_exe() {
                     Ok(exe) => {
                         let cmd = format!("\"{}\"", exe.display());
@@ -714,5 +920,30 @@ mod tests {
         assert_eq!(resolved_portable, Some(exe_dir.clone()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skip_uac_xml_disables_battery_and_time_limits_and_toggles_logon_trigger() {
+        let exe = Path::new(r"C:\Program Files\Mem & Pure\mempure.exe");
+        let sid = "S-1-5-21-1000-2000-3000-1001";
+
+        let xml_with_logon = build_skip_uac_task_xml(exe, sid, true);
+        assert!(xml_with_logon.contains("<LogonTrigger>"));
+        assert!(xml_with_logon.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml_with_logon.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml_with_logon.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml_with_logon.contains("<MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>"));
+        assert!(xml_with_logon.contains("<Arguments>--from-skip-uac</Arguments>"));
+        assert_eq!(
+            extract_xml_command(&xml_with_logon).as_deref(),
+            Some(r"C:\Program Files\Mem & Pure\mempure.exe")
+        );
+
+        let xml_without_logon = build_skip_uac_task_xml(exe, sid, false);
+        assert!(!xml_without_logon.contains("<LogonTrigger>"));
+        assert!(xml_without_logon.contains("<Triggers />"));
+
+        let sddl = build_skip_uac_sddl(sid);
+        assert_eq!(sddl, format!("D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;{sid})"));
     }
 }

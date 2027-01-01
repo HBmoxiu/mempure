@@ -77,6 +77,7 @@ fn main() {
             || set_skip_uac_on_start.is_some(),
         clean_on_start: args.iter().any(|a| a == "--clean-and-open"),
         set_skip_uac_on_start,
+        from_skip_uac: args.iter().any(|a| a == "--from-skip-uac"),
     };
 
     if let Err(e) = ui::app::run(options) {
