@@ -54,7 +54,7 @@
 | --- | --- | --- | --- |
 | 传统 C + GDI（如 Mem Reduct） | ~2–5 MB | < 1 MB | 缩放屏下有锯齿/发虚 |
 | WinUI 3 / Windows App SDK | ~50–80 MB | 数十 MB + 运行时 | 仍需单独绘制托盘 |
-| **MemPure（Rust + Win32 + Direct2D）** | **~1–5 MB（裁剪 WS）** | **~431 KB（含图标）** | **高清灰度抗锯齿 Direct2D** |
+| **MemPure（Rust + Win32 + Direct2D）** | **~1–5 MB（裁剪 WS）** | **~381 KB（含图标）** | **高清灰度抗锯齿 Direct2D** |
 
 ## 快捷操作与命令行参数
 
