@@ -17,6 +17,7 @@ use crate::ui::settings::{pick_color_dialog, pick_font_dialog};
 use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -61,6 +62,7 @@ const TIMER_REFRESH_ID: usize = 1;
 const TIMER_REFRESH_MS: u32 = 1000;
 const TIMER_OPEN_ON_START_ID: usize = 3;
 const WM_ANIM_TICK: u32 = WM_APP + 2;
+const WM_CLEAN_DONE: u32 = WM_APP + 3;
 const ANIM_DURATION_MS: u64 = 200;
 const SLIDE_IN_DURATION_MS: u64 = 240;
 const SLIDE_OUT_DURATION_MS: u64 = 180;
@@ -131,11 +133,18 @@ enum AggressiveArea {
     ModifiedPageList,
 }
 
+struct CleanCompletion {
+    result: CleanResult,
+    is_auto: bool,
+}
+
+static CLEAN_RESULT_SLOT: Mutex<Option<CleanCompletion>> = Mutex::new(None);
+
 enum PendingAction {
     ToggleFlyout,
     OpenSettings,
     BackToOverview,
-    CleanNow { manual: bool },
+    CleanNow { manual: bool, from_tray: bool },
     RelaunchElevated { args: &'static str },
     ConfirmEnableAggressiveArea(AggressiveArea),
     ShowContextMenu,
@@ -151,6 +160,8 @@ struct AppState {
     config: AppConfig,
     stats: MemoryStats,
     last_clean: Option<CleanResult>,
+    clean_in_progress: bool,
+    pending_clean_after_slide_out: Option<bool>,
     last_auto_clean: Instant,
     last_interval_clean: Instant,
     last_deactivate_hide: Option<Instant>,
@@ -175,7 +186,9 @@ impl AppState {
     }
 
     fn visible_flyout_hwnd(&self) -> Option<HWND> {
-        if FlyoutWindow::is_hwnd_visible(self.flyout.hwnd) {
+        if FlyoutWindow::is_hwnd_visible(self.flyout.hwnd)
+            && !matches!(self.flyout.anim, Some(FlyoutAnim::SlideOut { .. }))
+        {
             Some(self.flyout.hwnd)
         } else {
             None
@@ -240,15 +253,30 @@ impl AppState {
         }
     }
 
-    fn run_clean(&mut self, is_auto: bool) -> (Option<HWND>, Option<PendingAction>) {
+    fn start_clean_async(&mut self, is_auto: bool) -> (Option<HWND>, Option<PendingAction>) {
+        if self.clean_in_progress {
+            return (None, None);
+        }
         let mask = if is_auto {
             self.config.effective_auto_clean_mask()
         } else {
             self.config.clean_mask.clone()
         };
-        let res = clean_memory(&mask);
-        if res.requires_admin {
-            self.last_clean = Some(res);
+        if !mask.any_enabled() {
+            self.last_clean = Some(CleanResult {
+                before_used: self.stats.used_phys,
+                after_used: self.stats.used_phys,
+                ..Default::default()
+            });
+            return (self.visible_flyout_hwnd(), None);
+        }
+        if !self.is_elevated {
+            self.last_clean = Some(CleanResult {
+                before_used: self.stats.used_phys,
+                after_used: self.stats.used_phys,
+                requires_admin: true,
+                ..Default::default()
+            });
             return (
                 self.visible_flyout_hwnd(),
                 if is_auto {
@@ -260,16 +288,65 @@ impl AppState {
                 },
             );
         }
-        self.last_clean = Some(res);
+
+        self.clean_in_progress = true;
+        let host_hwnd_raw = self.host_hwnd.0 as usize;
+        let spawned = std::thread::Builder::new()
+            .name("mempure-clean".to_string())
+            .spawn(move || {
+                let result = clean_memory(&mask);
+                {
+                    let mut slot = CLEAN_RESULT_SLOT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(CleanCompletion { result, is_auto });
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(host_hwnd_raw as *mut _),
+                        WM_CLEAN_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+        if spawned.is_err() {
+            self.clean_in_progress = false;
+        }
+        (self.visible_flyout_hwnd(), None)
+    }
+
+    fn finish_clean(
+        &mut self,
+        completion: CleanCompletion,
+    ) -> (Option<HWND>, Option<PendingAction>, bool) {
+        self.clean_in_progress = false;
+        if completion.result.requires_admin {
+            self.last_clean = Some(completion.result);
+            return (
+                self.visible_flyout_hwnd(),
+                if completion.is_auto {
+                    None
+                } else {
+                    Some(PendingAction::RelaunchElevated {
+                        args: "--clean-and-open",
+                    })
+                },
+                false,
+            );
+        }
+        self.last_clean = Some(completion.result);
         self.last_auto_clean = Instant::now();
         self.last_interval_clean = Instant::now();
         self.refresh_stats();
         self.update_tray(false);
-        (self.visible_flyout_hwnd(), None)
+        let vis = self.visible_flyout_hwnd();
+        let should_trim = vis.is_none() && !FlyoutWindow::is_hwnd_visible(self.flyout.hwnd);
+        (vis, None, should_trim)
     }
 
     fn maybe_auto_clean(&mut self) -> Option<HWND> {
-        if !self.is_elevated {
+        if !self.is_elevated || self.clean_in_progress || self.flyout.anim.is_some() {
             return None;
         }
         let eff = self.config.effective_auto_clean_mask();
@@ -285,7 +362,7 @@ impl AppState {
                 >= Duration::from_secs(self.config.auto_clean_interval_min as u64 * 60);
 
         if threshold_hit || interval_hit {
-            let (hwnd_opt, _) = self.run_clean(true);
+            let (hwnd_opt, _) = self.start_clean_async(true);
             return hwnd_opt;
         }
         None
@@ -345,7 +422,19 @@ impl AppState {
     ) -> (Option<HWND>, Option<PendingAction>) {
         match target {
             FlyoutPaintTarget::OpenSettings => (None, Some(PendingAction::OpenSettings)),
-            FlyoutPaintTarget::CleanButton => (None, Some(PendingAction::CleanNow { manual: true })),
+            FlyoutPaintTarget::CleanButton => {
+                if self.clean_in_progress {
+                    (None, None)
+                } else {
+                    (
+                        None,
+                        Some(PendingAction::CleanNow {
+                            manual: true,
+                            from_tray: false,
+                        }),
+                    )
+                }
+            }
         }
     }
 
@@ -572,6 +661,7 @@ impl AppState {
                     dark_mode: self.dark_apps,
                     has_backdrop: self.flyout.has_backdrop,
                     is_elevated: self.is_elevated,
+                    is_cleaning: self.clean_in_progress,
                     last_clean: self.last_clean.as_ref(),
                     hover: self.flyout.hover,
                     pressed: self.flyout.pressed,
@@ -903,7 +993,7 @@ fn execute_action(action: PendingAction) {
         PendingAction::OpenSettings => {
             enum OpenSettingsPlan {
                 ResizeVisible(HWND),
-                ReverseVisible(HWND, f32),
+                ReverseVisible(HWND, f32, Option<bool>),
                 RevealHidden(HWND, bool),
             }
             let plan = APP_STATE.with(|cell| {
@@ -929,13 +1019,18 @@ fn execute_action(action: PendingAction) {
                     Some(OpenSettingsPlan::ResizeVisible(hwnd))
                 } else if was_visible && is_sliding_out {
                     let start_off = state.flyout.current_offset_y_dip;
+                    let pending_clean = state.pending_clean_after_slide_out.take();
                     state.flyout.current_height_dip = SETTINGS_HEIGHT_DIP;
                     state.flyout.anim = Some(FlyoutAnim::SlideIn {
                         start_offset_y: start_off,
                         started_at: Instant::now(),
                         duration_ms: SLIDE_IN_DURATION_MS,
                     });
-                    Some(OpenSettingsPlan::ReverseVisible(hwnd, start_off))
+                    Some(OpenSettingsPlan::ReverseVisible(
+                        hwnd,
+                        start_off,
+                        pending_clean,
+                    ))
                 } else {
                     state.flyout.current_height_dip = SETTINGS_HEIGHT_DIP;
                     state.flyout.current_offset_y_dip = 0.0;
@@ -948,7 +1043,7 @@ fn execute_action(action: PendingAction) {
                     start_anim_pacer(hwnd);
                     invalidate_hwnd(hwnd);
                 }
-                Some(OpenSettingsPlan::ReverseVisible(hwnd, start_off)) => {
+                Some(OpenSettingsPlan::ReverseVisible(hwnd, start_off, pending_clean)) => {
                     let (w_dip, h_dip) = FlyoutView::Settings.dimensions_dip();
                     if let Some((w, h, dpi)) =
                         FlyoutWindow::resize_and_anchor_hwnd(hwnd, w_dip, h_dip)
@@ -967,6 +1062,12 @@ fn execute_action(action: PendingAction) {
                     }
                     start_anim_pacer(hwnd);
                     invalidate_hwnd(hwnd);
+                    if let Some(manual) = pending_clean {
+                        execute_action(PendingAction::CleanNow {
+                            manual,
+                            from_tray: false,
+                        });
+                    }
                 }
                 Some(OpenSettingsPlan::RevealHidden(hwnd, dark_apps)) => {
                     reveal_flyout_with_paint(hwnd, FlyoutView::Settings, dark_apps, true);
@@ -1000,7 +1101,57 @@ fn execute_action(action: PendingAction) {
                 invalidate_hwnd(hwnd);
             }
         }
-        PendingAction::CleanNow { manual } => {
+        PendingAction::CleanNow { manual, from_tray } => {
+            let already_cleaning = APP_STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.clean_in_progress))
+                    .unwrap_or(false)
+            });
+            if already_cleaning {
+                return;
+            }
+
+            if from_tray {
+                let slide_out_hwnd = APP_STATE.with(|cell| {
+                    let Ok(guard) = cell.try_borrow() else {
+                        return None;
+                    };
+                    let state = guard.as_ref()?;
+                    let h = state.flyout.hwnd;
+                    if FlyoutWindow::is_hwnd_visible(h)
+                        && !matches!(state.flyout.anim, Some(FlyoutAnim::SlideOut { .. }))
+                    {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(h) = slide_out_hwnd {
+                    begin_flyout_slide_out(h);
+                }
+            }
+
+            let deferred = APP_STATE.with(|cell| {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(state) = guard.as_mut() else {
+                    return false;
+                };
+                if FlyoutWindow::is_hwnd_visible(state.flyout.hwnd)
+                    && matches!(state.flyout.anim, Some(FlyoutAnim::SlideOut { .. }))
+                {
+                    state.pending_clean_after_slide_out = Some(manual);
+                    true
+                } else {
+                    false
+                }
+            });
+            if deferred {
+                return;
+            }
+
             if manual {
                 let confirm_info = APP_STATE.with(|cell| {
                     let Ok(guard) = cell.try_borrow() else {
@@ -1053,7 +1204,7 @@ fn execute_action(action: PendingAction) {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     return None;
                 };
-                guard.as_mut().map(|state| state.run_clean(!manual))
+                guard.as_mut().map(|state| state.start_clean_async(!manual))
             });
             if let Some((inv_hwnd, follow_up)) = result {
                 if let Some(hwnd) = inv_hwnd {
@@ -1252,7 +1403,12 @@ fn dispatch_menu_command(cmd: usize) {
     let mut action = None;
     let mut inv_hwnd = None;
     match cmd {
-        CMD_CLEAN => action = Some(PendingAction::CleanNow { manual: true }),
+        CMD_CLEAN => {
+            action = Some(PendingAction::CleanNow {
+                manual: true,
+                from_tray: false,
+            })
+        }
         CMD_SETTINGS => action = Some(PendingAction::OpenSettings),
         CMD_ELEVATE => {
             action = Some(PendingAction::RelaunchElevated { args: "--open" });
@@ -1552,7 +1708,10 @@ fn hiword(val: usize) -> i16 {
 fn map_tray_click_action(act: TrayClickAction) -> Option<PendingAction> {
     match act {
         TrayClickAction::ShowFlyout => Some(PendingAction::ToggleFlyout),
-        TrayClickAction::CleanMemory => Some(PendingAction::CleanNow { manual: true }),
+        TrayClickAction::CleanMemory => Some(PendingAction::CleanNow {
+            manual: true,
+            from_tray: true,
+        }),
         TrayClickAction::None => None,
     }
 }
@@ -1601,6 +1760,33 @@ unsafe extern "system" fn tray_wnd_proc(
             };
             if let Some(act) = action {
                 execute_action(act);
+            }
+            LRESULT(0)
+        }
+        WM_CLEAN_DONE => {
+            let completion = {
+                let mut slot = CLEAN_RESULT_SLOT
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                slot.take()
+            };
+            if let Some(comp) = completion {
+                let outcome = APP_STATE.with(|cell| {
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        return None;
+                    };
+                    guard.as_mut().map(|state| state.finish_clean(comp))
+                });
+                if let Some((vis, follow_up, should_trim)) = outcome {
+                    if let Some(h) = vis {
+                        invalidate_hwnd(h);
+                    } else if should_trim {
+                        trim_working_set();
+                    }
+                    if let Some(next) = follow_up {
+                        execute_action(next);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -1833,6 +2019,20 @@ unsafe extern "system" fn flyout_wnd_proc(
                         );
                         FlyoutWindow::hide_hwnd(hwnd);
                         trim_working_set();
+                        let pending_clean = APP_STATE.with(|cell| {
+                            cell.try_borrow_mut()
+                                .ok()
+                                .and_then(|mut g| {
+                                    g.as_mut()
+                                        .and_then(|s| s.pending_clean_after_slide_out.take())
+                                })
+                        });
+                        if let Some(manual) = pending_clean {
+                            execute_action(PendingAction::CleanNow {
+                                manual,
+                                from_tray: false,
+                            });
+                        }
                     }
                     Some(AnimStep::Resize { height, finished }) => {
                         if finished && !keep_settings_pacer {
@@ -1890,7 +2090,11 @@ unsafe extern "system" fn flyout_wnd_proc(
                     };
                     match state.flyout.view {
                         FlyoutView::Overview => {
-                            if state.flyout.hover.is_some() {
+                            if state.clean_in_progress
+                                && state.flyout.hover == Some(FlyoutPaintTarget::CleanButton)
+                            {
+                                IDC_ARROW
+                            } else if state.flyout.hover.is_some() {
                                 IDC_HAND
                             } else {
                                 IDC_ARROW
@@ -1978,7 +2182,12 @@ unsafe extern "system" fn flyout_wnd_proc(
                 let scale = state.flyout.dpi.max(96) as f32 / 96.0;
                 match state.flyout.view {
                     FlyoutView::Overview => {
-                        state.flyout.pressed = hit_test(x_px / scale, y_px / scale);
+                        let hit = hit_test(x_px / scale, y_px / scale);
+                        if hit == Some(FlyoutPaintTarget::CleanButton) && state.clean_in_progress {
+                            state.flyout.pressed = None;
+                            return false;
+                        }
+                        state.flyout.pressed = hit;
                         true
                     }
                     FlyoutView::Settings => {
@@ -2717,6 +2926,8 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             config,
             stats,
             last_clean: None,
+            clean_in_progress: false,
+            pending_clean_after_slide_out: None,
             last_auto_clean: Instant::now(),
             last_interval_clean: Instant::now(),
             last_deactivate_hide: None,
@@ -2729,9 +2940,6 @@ pub fn run(options: RunOptions) -> Result<(), String> {
             is_elevated: elevated,
         };
 
-        if options.clean_on_start && state.is_elevated {
-            let _ = state.run_clean(false);
-        }
         if let Some(target) = options.set_skip_uac_on_start {
             if state.is_elevated {
                 state.config.skip_uac = target;
@@ -2745,9 +2953,20 @@ pub fn run(options: RunOptions) -> Result<(), String> {
         }
         state.update_tray(true);
 
+        let should_clean_on_start = options.clean_on_start && state.is_elevated;
         APP_STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
+
+        if should_clean_on_start {
+            APP_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(state) = guard.as_mut() {
+                        let _ = state.start_clean_async(false);
+                    }
+                }
+            });
+        }
 
         if open_flyout {
             let _ = SetTimer(host_hwnd, TIMER_OPEN_ON_START_ID, 80, None);

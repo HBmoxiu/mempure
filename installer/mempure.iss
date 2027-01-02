@@ -1,4 +1,4 @@
-#ifndef MyAppVersion
+﻿#ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
 #endif
 #ifndef MySourceExe
@@ -36,17 +36,29 @@ PrivilegesRequiredOverridesAllowed=dialog
 AppMutex=Local\MemPure_SingleInstance_Mutex
 CloseApplications=yes
 CloseApplicationsFilter=mempure.exe
+ShowLanguageDialog=yes
 
 [Languages]
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
+Name: "chinesetraditional"; MessagesFile: "languages\ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
+[CustomMessages]
+chinesesimplified.AutoStartWithWindows=开机自动启动 MemPure
+chinesetraditional.AutoStartWithWindows=開機自動啟動 MemPure
+english.AutoStartWithWindows=Start MemPure automatically with Windows
+german.AutoStartWithWindows=MemPure automatisch mit Windows starten
+japanese.AutoStartWithWindows=Windows 起動時に MemPure を自動実行
+korean.AutoStartWithWindows=Windows 시작 시 MemPure 자동 실행
+russian.AutoStartWithWindows=Автоматически запускать MemPure при старте Windows
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "autostart"; Description: "Start MemPure automatically with Windows"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:AutoStartWithWindows}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#MySourceExe}"; DestDir: "{app}"; DestName: "mempure.exe"; Flags: ignoreversion

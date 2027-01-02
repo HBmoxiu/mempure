@@ -38,6 +38,7 @@ pub struct PaintState<'a> {
     pub dark_mode: bool,
     pub has_backdrop: bool,
     pub is_elevated: bool,
+    pub is_cleaning: bool,
     pub last_clean: Option<&'a CleanResult>,
     pub hover: Option<FlyoutPaintTarget>,
     pub pressed: Option<FlyoutPaintTarget>,
@@ -347,7 +348,13 @@ pub fn paint_flyout(
 
         // Primary Clean button
         let btn_rect = rect(16.0, 254.0, 388.0, 42.0);
-        let btn_color = if state.pressed == Some(FlyoutPaintTarget::CleanButton) {
+        let btn_color = if state.is_cleaning {
+            if state.dark_mode {
+                rgba(0, 120, 212, 0.56)
+            } else {
+                rgba(0, 103, 192, 0.58)
+            }
+        } else if state.pressed == Some(FlyoutPaintTarget::CleanButton) {
             pal.accent_pressed
         } else if state.hover == Some(FlyoutPaintTarget::CleanButton) {
             pal.accent_hover
@@ -363,8 +370,15 @@ pub fn paint_flyout(
             },
             &btn_brush,
         );
-        let white_brush = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
-        let btn_label = if state.is_elevated {
+        let label_color = if state.is_cleaning {
+            rgba(255, 255, 255, 0.88)
+        } else {
+            rgba(255, 255, 255, 1.0)
+        };
+        let white_brush = rt.CreateSolidColorBrush(&label_color, None)?;
+        let btn_label = if state.is_cleaning {
+            s.btn_cleaning
+        } else if state.is_elevated {
             s.btn_clean
         } else {
             s.btn_elevate_clean
@@ -383,40 +397,42 @@ pub fn paint_flyout(
         )?;
 
         // Optional clean result line directly under the button.
-        if let Some(res) = state.last_clean {
-            let status_text = if res.requires_admin {
-                s.status_need_admin.to_string()
-            } else if res.operations_attempted == 0 {
-                s.status_no_area.to_string()
-            } else if res.freed_bytes > 0 {
-                format!("{} {}", s.status_freed_prefix, format_bytes(res.freed_bytes))
-            } else {
-                s.status_no_gain.to_string()
-            };
-            let status_brush = if res.freed_bytes > 0 {
-                rt.CreateSolidColorBrush(
-                    &if state.dark_mode {
-                        rgba(134, 239, 172, 0.95)
-                    } else {
-                        rgba(21, 128, 61, 0.95)
-                    },
-                    None,
-                )?
-            } else {
-                text_sec
-            };
-            draw_text(
-                ctx,
-                rt,
-                lang,
-                &status_text,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                13.0,
-                rect(16.0, 302.0, 388.0, 24.0),
-                &status_brush,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
+        if !state.is_cleaning {
+            if let Some(res) = state.last_clean {
+                let status_text = if res.requires_admin {
+                    s.status_need_admin.to_string()
+                } else if res.operations_attempted == 0 {
+                    s.status_no_area.to_string()
+                } else if res.freed_bytes > 0 {
+                    format!("{} {}", s.status_freed_prefix, format_bytes(res.freed_bytes))
+                } else {
+                    s.status_no_gain.to_string()
+                };
+                let status_brush = if res.freed_bytes > 0 {
+                    rt.CreateSolidColorBrush(
+                        &if state.dark_mode {
+                            rgba(134, 239, 172, 0.95)
+                        } else {
+                            rgba(21, 128, 61, 0.95)
+                        },
+                        None,
+                    )?
+                } else {
+                    text_sec
+                };
+                draw_text(
+                    ctx,
+                    rt,
+                    lang,
+                    &status_text,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    13.0,
+                    rect(16.0, 302.0, 388.0, 24.0),
+                    &status_brush,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                )?;
+            }
         }
 
         rt.EndDraw(None, None)

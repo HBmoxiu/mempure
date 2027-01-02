@@ -608,17 +608,20 @@ mod tests {
             let config = AppConfig::default();
 
             for dark in [true, false] {
-                let state = PaintState {
-                    stats: &stats,
-                    config: &config,
-                    dark_mode: dark,
-                    has_backdrop: flyout.has_backdrop,
-                    is_elevated: false,
-                    last_clean: None,
-                    hover: None,
-                    pressed: None,
-                };
-                flyout.paint(&ctx, &state);
+                for is_cleaning in [false, true] {
+                    let state = PaintState {
+                        stats: &stats,
+                        config: &config,
+                        dark_mode: dark,
+                        has_backdrop: flyout.has_backdrop,
+                        is_elevated: false,
+                        is_cleaning,
+                        last_clean: None,
+                        hover: None,
+                        pressed: None,
+                    };
+                    flyout.paint(&ctx, &state);
+                }
             }
             FlyoutWindow::reveal_after_paint(flyout.hwnd, ow, oh, 0.0);
 

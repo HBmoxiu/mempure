@@ -18,6 +18,7 @@ pub struct Strings {
     pub label_processes: &'static str,
     pub btn_clean: &'static str,
     pub btn_elevate_clean: &'static str,
+    pub btn_cleaning: &'static str,
     pub status_freed_prefix: &'static str,
     pub status_no_gain: &'static str,
     pub status_need_admin: &'static str,
@@ -106,6 +107,7 @@ pub const ZH_CN: Strings = Strings {
     label_processes: "进程",
     btn_clean: "清理内存",
     btn_elevate_clean: "以管理员重启并清理",
+    btn_cleaning: "正在清理...",
     status_freed_prefix: "已释放",
     status_no_gain: "当前已较干净",
     status_need_admin: "需要管理员权限",
@@ -187,6 +189,7 @@ pub const ZH_TW: Strings = Strings {
     label_processes: "處理程序",
     btn_clean: "清理記憶體",
     btn_elevate_clean: "以管理員重啟並清理",
+    btn_cleaning: "正在清理...",
     status_freed_prefix: "已釋放",
     status_no_gain: "目前已較乾淨",
     status_need_admin: "需要管理員權限",
@@ -268,6 +271,7 @@ pub const EN_US: Strings = Strings {
     label_processes: "Procs",
     btn_clean: "Clean Memory",
     btn_elevate_clean: "Restart as Admin to Clean",
+    btn_cleaning: "Cleaning...",
     status_freed_prefix: "Freed",
     status_no_gain: "Already clean",
     status_need_admin: "Admin required",
@@ -349,6 +353,7 @@ pub const JA_JP: Strings = Strings {
     label_processes: "プロセス",
     btn_clean: "メモリをクリーンアップ",
     btn_elevate_clean: "管理者として再起動し実行",
+    btn_cleaning: "クリーンアップ中...",
     status_freed_prefix: "解放済み",
     status_no_gain: "すでに最適です",
     status_need_admin: "管理者権限が必要です",
@@ -430,6 +435,7 @@ pub const KO_KR: Strings = Strings {
     label_processes: "프로세스",
     btn_clean: "메모리 정리",
     btn_elevate_clean: "관리자로 다시 시작 및 정리",
+    btn_cleaning: "정리 중...",
     status_freed_prefix: "확보됨",
     status_no_gain: "이미 최적화됨",
     status_need_admin: "관리자 권한 필요",
@@ -511,6 +517,7 @@ pub const DE_DE: Strings = Strings {
     label_processes: "Prozesse",
     btn_clean: "Speicher bereinigen",
     btn_elevate_clean: "Als Admin neu starten & bereinigen",
+    btn_cleaning: "Bereinige...",
     status_freed_prefix: "Freigegeben:",
     status_no_gain: "Bereits sauber",
     status_need_admin: "Admin-Rechte nötig",
@@ -592,6 +599,7 @@ pub const RU_RU: Strings = Strings {
     label_processes: "Процессы",
     btn_clean: "Очистить память",
     btn_elevate_clean: "Перезапуск от админа и очистка",
+    btn_cleaning: "Очистка...",
     status_freed_prefix: "Освобождено",
     status_no_gain: "Уже чисто",
     status_need_admin: "Нужны права админа",
@@ -722,6 +730,7 @@ mod tests {
             let s = strings_for(lang);
             assert_eq!(s.app_name, "MemPure");
             assert!(!s.btn_clean.is_empty());
+            assert!(!s.btn_cleaning.is_empty());
             assert!(!s.tab_cleaning.is_empty());
             assert!(!s.menu_areas.is_empty());
             assert!(!language_native_name(lang, s).is_empty());
