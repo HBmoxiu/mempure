@@ -54,7 +54,7 @@ Get the latest release from the [Releases page](https://github.com/HBmoxiu/mempu
 | --- | --- | --- | --- |
 | Classic C + GDI (e.g. Mem Reduct) | ~2–5 MB | < 1 MB | Jagged / aliased on scaled displays |
 | WinUI 3 / Windows App SDK | ~50–80 MB | Tens of MB + runtime | Requires separate tray rendering |
-| **MemPure (Rust + Win32 + Direct2D)** | **~1–5 MB idle (trimmed WS)** | **~381 KB (incl. icon)** | **Crisp grayscale anti-aliased Direct2D** |
+| **MemPure (Rust + Win32 + Direct2D)** | **~1–5 MB idle (trimmed WS)** | **~384 KB (incl. icon)** | **Crisp grayscale anti-aliased Direct2D** |
 
 ## Usage & CLI Flags
 
